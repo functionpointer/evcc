@@ -259,6 +259,72 @@ func TestOptimizerPartialSurplusRegime(t *testing.T) {
 	}
 }
 
+func TestOptimizerPartialSurplusCustomThresholds(t *testing.T) {
+	const minP = 1380.0
+
+	tc := []struct {
+		enabled         bool
+		sitePower       float64
+		enable, disable float64
+		expect          func(h *api.MockCharger)
+	}{
+		// disable tests
+		// custom thresholds similar to surplusShare
+		// partial surplus lower than expected and we stop
+		{true, minP * 0.7, -minP * 0.4, minP * 0.6, func(h *api.MockCharger) { h.EXPECT().Enable(false) }},
+		// partial surplus as expected, we continue
+		{true, minP * 0.5, -minP * 0.4, minP * 0.6, func(h *api.MockCharger) { h.EXPECT().MaxCurrent(int64(minA)) }},
+
+		// custom threshold below surplusShare, we charge even with low surplus
+		{true, minP * 0.7, -minP * 0.1, minP * 0.95, func(h *api.MockCharger) { h.EXPECT().MaxCurrent(int64(minA)) }},
+
+		// custom threshold above surplusShare, we stop even with expected surplus
+		{true, minP * 0.5, -minP * 0.8, minP * 0.1, func(h *api.MockCharger) { h.EXPECT().Enable(false) }},
+
+		// enable tests
+		// custom thresholds similar to surplusShare
+		// partial surplus as expected, we start
+		{false, -minP * 1, -minP * 0.4, minP * 0.6, func(h *api.MockCharger) { h.EXPECT().Enable(true) }},
+		// partial surplus as expected, we continue
+		{false, minP * 0.5, -minP * 0.4, minP * 0.6, func(h *api.MockCharger) { h.EXPECT().MaxCurrent(int64(minA)) }},
+
+		// custom threshold below surplusShare, we charge even with low surplus
+		{false, minP * 0.7, -minP * 0.1, minP * 0.95, func(h *api.MockCharger) { h.EXPECT().MaxCurrent(int64(minA)) }},
+
+		// custom threshold above surplusShare, we stop even with expected surplus
+		{false, minP * 0.7, -minP * 0.8, minP * 0.1, func(h *api.MockCharger) { h.EXPECT().Enable(false) }},
+	}
+
+	for _, tc := range tc {
+		t.Log(tc)
+
+		lp, charger, ctrl := automaticLoadpoint(t, api.AlwaysChargeOff, true)
+
+		lp.enabled = tc.enabled
+		if lp.enabled {
+			lp.offeredCurrent = minA + 0.1
+		} else {
+			// override the pre-configured Enabled() in automaticLoadpoint so the charger is disabled
+			charger.Enabled()
+			charger.Status()
+			charger.EXPECT().Status().Return(api.StatusA, nil)
+		}
+
+		lp.clock.(*clock.Mock).Add(time.Hour)                                                     // elapsed must lie in the past
+		lp.pvTimer = elapsed                                                                      // previous grid-fed slot
+		lp.setSuggestion(&types.Suggestion{Action: actionCharge, Charge: minP, Grid: minP * 0.5}) // surplusShare 0.5
+		lp.Enable.Threshold = tc.enable
+		lp.Disable.Threshold = tc.disable
+
+		if tc.expect != nil {
+			tc.expect(charger)
+		}
+		lp.Update(tc.sitePower, 0, nil, nil, false, false, 0, nil, nil, nil)
+
+		ctrl.Finish()
+	}
+}
+
 // TestOptimizerBatteryFed covers a minimum charge the home battery covers (#34809):
 // the pv loop would count the discharge as deficit and stop after the disable delay,
 // so the loadpoint is pinned to the setpoint instead
